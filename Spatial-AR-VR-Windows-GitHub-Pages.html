@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Spatial AR/VR Windows – GitHub Pages</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  :root {
+    --bg: #111;
+    --glass: rgba(255,255,255,0.07);
+    --border: rgba(255,255,255,0.15);
+    --accent: #00d4ff;
+  }
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{height:100vh;display:flex;justify-content:center;align-items:center;background:var(--bg);color:#fff;font-family:system-ui;}
+  #ui{position:fixed;top:0;left:0;width:100%;height:100%;pointer-events:none;}
+  #start{pointer-events:auto;background:linear-gradient(135deg, var(--accent), #0066ff);border:none;color:#fff;padding:14px 32px;font-size:1rem;border-radius:12px;cursor:pointer;
+        box-shadow:0 8px 24px rgba(0,212,255,0.4);transition:transform .2s,box-shadow .2s;}
+  #start:hover{transform:scale(1.05);box-shadow:0 12px 32px rgba(0,212,255,0.6);}
+  #status{margin-top:12px;font-size:.9rem;color:#aaa;text-align:center;max-width:320px;}
+  canvas{display:block}
+  .hidden{display:none}
+</style>
+<!-- three.js (non‑module build) -->
+<script src="https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.min.js"></script>
+</head>
+<body>
+<div id="ui">
+  <button id="start">Enter Spatial AR/VR</button>
+  <div id="status">Tap “Enter” to start. Hand tracking will appear on supported devices.</div>
+</div>
+<script>
+
+const {Scene, PerspectiveCamera, WebGLRenderer, Color, AmbientLight, DirectionalLight,
+       Group, Mesh, PlaneGeometry, MeshPhysicalMaterial, MeshBasicMaterial,
+       CanvasTexture, Raycaster, Vector2, Vector3} = THREE;
+
+// --------------------------------------------
+// Basic Three.js / WebXR set‑up
+// --------------------------------------------
+const scene = new Scene();
+scene.background = new Color('#111');
+
+const camera = new PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 10);
+camera.position.set(0, 1.6, 2);
+
+const renderer = new WebGLRenderer({alpha:true, antialias:true});
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+// Lights
+scene.add(new AmbientLight(0xffffff, 0.6));
+scene.add(new DirectionalLight(0xffffff, 0.8));
+
+// --------------------------------------------
+// 3D Windows
+// --------------------------------------------
+const WINDOWS = [];
+const PIPCH = 0.04;   // pinch threshold (m)
+
+function wrapText(text, ctx, maxW){ 
+  const words=text.split(' '); let lines=[], line=''; 
+  words.forEach(w=>{let t=line+w+' '; if(ctx.measureText(t).width>maxW){lines.push(line.trim());line=w+' ';}else{line=t;}}); 
+  lines.push(line.trim()); return lines;
+}
+
+class SpaceWin{
+  constructor(id,pos,content){
+    this.id=id;
+    this.group=new Group(); this.group.position.copy(pos);
+    // glass pane
+    const geo=new PlaneGeometry(0.6,0.4);
+    const mat=new MeshPhysicalMaterial({color:0x111111, metalness:0.1, roughness:0.2, transmission:0.85, thickness:0.1, opacity:0.9, transparent:true});
+    this.mesh=new Mesh(geo,mat); this.group.add(this.mesh);
+    // canvas content
+    this.canvas=document.createElement('canvas'); this.canvas.width=512; this.canvas.height=340;
+    this.ctx=this.canvas.getContext('2d'); this.update(content);
+    const tex=new CanvasTexture(this.canvas);
+    const gGeo=new PlaneGeometry(0.54,0.35);
+    const gMat=new MeshBasicMaterial({map:tex,transparent:true});
+    this.gMesh=new Mesh(gGeo,gMat); this.gMesh.position.z=0.005; this.group.add(this.gMesh);
+    scene.add(this.group);
+    this.scale=1;
+  }
+  update(text){
+    const ctx=this.ctx; ctx.fillStyle='#0a0a0f'; ctx.fillRect(0,0,512,340);
+    ctx.fillStyle='#fff'; ctx.font='bold 24px system-ui'; ctx.textAlign='center';
+    ctx.fillText(`Win ${this.id}`,256,40);
+    ctx.font='18px system-ui'; ctx.fillStyle='#ccc';
+    const lines=wrapText(text,ctx, 480);
+    let y=90; lines.forEach(l=>{ctx.fillText(l,256,y); y+=24;});
+    if(this.gMesh.material.map) this.gMesh.material.map.needsUpdate=true;
+  }
+  crop(factor){
+    this.gMesh.scale.set(factor,factor,1);
+  }
+  move(pos){ this.group.position.copy(pos); }
+  scaleMedia(s){ this.group.scale.setScalar(s); }
+}
+
+// sample windows
+new SpaceWin(1,new Vector3(-0.6,1.3,-1), 'Pinch to drag.\nQuick pinches crop.\nAdd more AR content here.');
+new SpaceWin(2,new Vector3(0,1.5,-1.2), 'AR camera passthrough\nSupports hand tracking\nWork best on Quest or Android.');
+new SpaceWin(3,new Vector3(0.6,1.3,-1), 'Drag to move\nScale with double‑pinch\nUse the button to toggle scale');
+
+// --------------------------------------------
+// Hand‑tracking & gestures
+// --------------------------------------------
+const handGroups={};
+let selected=null, dragging=false, offset=new Vector3(), pinchStart=0;
+const raycaster=new Raycaster(); const pointer=new Vector2();
+
+async function initXR(){
+  const session = await navigator.xr.requestSession('immersive-ar', {optionalFeatures:['local-floor','hand-tracking']});
+  renderer.xr.setSession(session);
+  session.addEventListener('inputsourceschange', onInput);
+  session.addEventListener('end',()=>{document.getElementById('start').classList.remove('hidden');});
+  renderer.setAnimationLoop(onXR);
+}
+
+function onInput(e){
+  for(const src of e.added){
+    if(src.hand){
+      const g=new Group(); g.userData.joints={}; scene.add(g); handGroups[src.handedness]=g;
+    }
+  }
+  for(const src of e.removed){
+    if(handGroups[src.handedness]){scene.remove(handGroups[src.handedness]); delete handGroups[src.handedness];}
+  }
+}
+
+function applyHandData(handData,group){
+  const joints=group.userData.joints;
+  ['wrist','index-tip','thumb-tip'].forEach(name=>{
+    const j=handData.joints.get(name);
+    if(j){
+      if(!joints[name]){joints[name]=new Mesh(new THREE.SphereGeometry(0.003,6,6), new MeshBasicMaterial({color:0x00d4ff})); group.add(joints[name]);}
+      joints[name].position.copy(j.position);
+    }
+  });
+  const wrist=joints['wrist'];
+  if(wrist){group.position.copy(wrist.position); group.quaternion.copy(wrist.orientation);}
+}
+
+function pinchDistance(hand){
+  const idx=hand.joints.get('index-tip');
+  const tib=hand.joints.get('thumb-tip');
+  return idx.position.distanceTo(tib.position);
+}
+
+function onXR(time,frame){
+  if(frame==null){renderer.render(scene,camera);return;}
+  const referenceSpace=renderer.xr.getReferenceSpace();
+  const pose=frame.getViewerPose(referenceSpace);
+  if(!pose)return;
+  // update hands
+  for(const src of frame.getInputSources()){
+    if(src.hand){
+      const g=handGroups[src.handedness];
+      applyHandData(src.hand,g);
+      const dist=pinchDistance(src.hand);
+      if(dist<PIPCH){
+        // do gesture logic
+        const handPos=new Vector3();
+        handPos.add(jointPos(src.hand,'index-tip')).add(jointPos(src.hand,'thumb-tip')).multiplyScalar(0.5);
+        // raycast from camera to pinch point
+        const dir=new Vector3().subVectors(handPos,controllerReferenceSpace(referenceSpace)).normalize();
+        raycaster.set(camera.position,dir);
+        const hits=raycaster.intersectObjects(WINDOWS.map(w=>w.mesh),true);
+        if(hits.length){
+          const win=WINDOWS.find(w=>w.group===hits[0].object.parent);
+          if(win){
+            if(!selected||selected!==win){selected=win;dragging=true;offset.copy(win.group.position).sub(handPos); pinchStart=performance.now();}
+            if(dragging){win.move( handPos.clone().add(offset) );}
+          }
+        }
+      }else{
+        if(selected){const now=performance.now(); if(now-pinchStart<300){selected.crop(0.7);} dragging=false; selected=null;}
+      }
+    }
+  }
+  renderer.render(scene,camera);
+}
+
+function jointPos(hand,name){ const j=hand.joints.get(name); return j? j.position : new Vector3(); }
+function controllerReferenceSpace(space){ return space.originOffset ? space.originOffset.origin : new Vector3(); }
+
+// --------------------------------------------
+// UI
+// --------------------------------------------
+document.getElementById('start').addEventListener('click',()=>{ 
+  if(navigator.xr){initXR();document.getElementById('start').classList.add('hidden');}
+});
+</script>
+</body>
+</html>
